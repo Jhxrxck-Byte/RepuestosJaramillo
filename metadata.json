@@ -1,0 +1,6 @@
+{
+  "name": "Repuestos Jaramillo EIRL - Sistema Web de Inventario y Ventas",
+  "description": "Sistema integral de gestión de repuestos automotrices, inventario por presentación independiente, compras, ventas, trazabilidad y catálogo público para Repuestos Jaramillo EIRL.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

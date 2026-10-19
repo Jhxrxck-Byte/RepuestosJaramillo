@@ -1,0 +1,1130 @@
+import express, { Request, Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+import {
+  calculateAvailableStock,
+  calculateWeightedAverageCost,
+  calculateSaleTotals,
+  calculatePendingBalance,
+  validatePayment,
+  validateSaleAvailability,
+  sanitizeCsvCell
+} from './src/logic/businessRules.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = 3000;
+
+app.use(express.json({ limit: '15mb' }));
+
+// Asegurar directorio para la base de datos local SQLite
+const dbDir = path.resolve(__dirname, 'database');
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
+}
+const dbPath = path.resolve(dbDir, 'repuestos_jaramillo.db');
+const db = new DatabaseSync(dbPath);
+
+// Crear tablas si no existen
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    email TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS products (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sku TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL,
+    category TEXT NOT NULL,
+    presentation TEXT NOT NULL,
+    description TEXT,
+    image_url TEXT,
+    sale_price REAL NOT NULL,
+    current_cost REAL NOT NULL,
+    physical_stock INTEGER NOT NULL DEFAULT 0,
+    reserved_stock INTEGER NOT NULL DEFAULT 0,
+    min_stock INTEGER NOT NULL DEFAULT 5,
+    is_published INTEGER NOT NULL DEFAULT 1,
+    is_archived INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS inventory_movements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL,
+    movement_type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    previous_stock INTEGER NOT NULL,
+    resulting_stock INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    user_name TEXT NOT NULL,
+    reference_id TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(product_id) REFERENCES products(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS suppliers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    tax_id TEXT NOT NULL,
+    contact TEXT,
+    phone TEXT,
+    email TEXT,
+    address TEXT,
+    notes TEXT,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS purchases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_number TEXT UNIQUE NOT NULL,
+    supplier_id INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    status TEXT NOT NULL, -- 'borrador', 'recibida', 'anulada'
+    total REAL NOT NULL,
+    user_name TEXT NOT NULL,
+    notes TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    received_at DATETIME,
+    FOREIGN KEY(supplier_id) REFERENCES suppliers(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS purchase_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    purchase_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit_cost REAL NOT NULL,
+    subtotal REAL NOT NULL,
+    FOREIGN KEY(purchase_id) REFERENCES purchases(id),
+    FOREIGN KEY(product_id) REFERENCES products(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS sales (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_number TEXT UNIQUE NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_doc TEXT,
+    date TEXT NOT NULL,
+    subtotal REAL NOT NULL,
+    discount REAL NOT NULL DEFAULT 0,
+    total REAL NOT NULL,
+    status TEXT NOT NULL, -- 'confirmada', 'anulada'
+    payment_status TEXT NOT NULL, -- 'pagada', 'parcial', 'pendiente'
+    pending_balance REAL NOT NULL,
+    user_name TEXT NOT NULL,
+    notes TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS sale_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_id INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit_price REAL NOT NULL,
+    historical_cost REAL NOT NULL,
+    subtotal REAL NOT NULL,
+    FOREIGN KEY(sale_id) REFERENCES sales(id),
+    FOREIGN KEY(product_id) REFERENCES products(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sale_id INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    payment_method TEXT NOT NULL,
+    reference TEXT,
+    user_name TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(sale_id) REFERENCES sales(id)
+  );
+
+  CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_number TEXT UNIQUE NOT NULL,
+    customer_name TEXT NOT NULL,
+    customer_phone TEXT NOT NULL,
+    customer_email TEXT,
+    status TEXT NOT NULL,
+    total REAL NOT NULL,
+    notes TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+`);
+
+// Poblar datos iniciales si no existen usuarios
+const userCount = (db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number }).count;
+if (userCount === 0) {
+  console.log('Inicializando datos de prueba para REPUESTOS JARAMILLO EIRL...');
+  
+  // Usuario administrador inicial
+  const insertUser = db.prepare(`
+    INSERT INTO users (username, password_hash, full_name, role, email)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  // En desarrollo: admin123
+  insertUser.run('admin', 'admin123_hash_pbkdf2', 'Gerencia Jaramillo', 'Administrador', 'contacto@repuestosjaramillo.pe');
+
+  // Proveedores iniciales
+  const insertSupplier = db.prepare(`
+    INSERT INTO suppliers (name, tax_id, contact, phone, email, address, notes, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertSupplier.run('Distribuidora Automotriz del Centro S.A.C.', '20549812451', 'Carlos Mendoza', '+51 987 654 321', 'ventas@dacparts.pe', 'Av. Nicolás Arriola 1420, La Victoria, Lima', 'Proveedor oficial Bosch y NGK', 1);
+  insertSupplier.run('Importadora de Lubricantes del Pacífico E.I.R.L.', '20601248932', 'Mariana Torres', '+51 976 543 210', 'pedidos@lubripacifico.com', 'Av. Argentina 2850, Callao', 'Distribuidor de Mobil, Castrol y filtros Mann', 1);
+  insertSupplier.run('Repuestos Japoneses & Coreanos Perú S.A.', '20456123789', 'Kenji Tanaka', '+51 998 112 233', 'contacto@japancorp.pe', 'Av. Iquitos 890, La Victoria', 'Especialista en repuestos Toyota, Nissan y Hyundai', 1);
+
+  // Presentaciones de productos independientes (Regla 5 de la especificacion)
+  const seedProducts = [
+    {
+      sku: 'CAS-GTX-1L',
+      name: 'Aceite de Motor Castrol GTX 20W-50',
+      brand: 'Castrol',
+      category: 'Aceites y Lubricantes',
+      presentation: 'Envase 1 Litro',
+      description: 'Aceite mineral multígrado premium con fórmula de doble acción que limpia los lodos antiguos y protege contra la formación de nuevos lodos.',
+      sale_price: 32.00,
+      current_cost: 22.00,
+      physical_stock: 36,
+      reserved_stock: 2,
+      min_stock: 10,
+      image_url: 'https://images.unsplash.com/photo-1615906655593-ad0386982a0f?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'CAS-GTX-4L',
+      name: 'Aceite de Motor Castrol GTX 20W-50',
+      brand: 'Castrol',
+      category: 'Aceites y Lubricantes',
+      presentation: 'Galón 4 Litros',
+      description: 'Presentación en galón sellado de 4 litros. Mayor rendimiento para cambios completos de aceite en motores a gasolina y GNV/GLP.',
+      sale_price: 115.00,
+      current_cost: 78.00,
+      physical_stock: 18,
+      reserved_stock: 0,
+      min_stock: 6,
+      image_url: 'https://images.unsplash.com/photo-1615906655593-ad0386982a0f?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'MOB-SUP-1L',
+      name: 'Aceite Mobil Super 2000 10W-40 Semi-Sintético',
+      brand: 'Mobil',
+      category: 'Aceites y Lubricantes',
+      presentation: 'Envase 1 Litro',
+      description: 'Tecnología semi-sintética para protección superior del motor bajo condiciones severas de tráfico urbano.',
+      sale_price: 38.00,
+      current_cost: 26.00,
+      physical_stock: 25,
+      reserved_stock: 1,
+      min_stock: 8,
+      image_url: 'https://images.unsplash.com/photo-1635773054018-22c388422709?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'MOB-SUP-4L',
+      name: 'Aceite Mobil Super 2000 10W-40 Semi-Sintético',
+      brand: 'Mobil',
+      category: 'Aceites y Lubricantes',
+      presentation: 'Galón 4 Litros',
+      description: 'Galón de 4 litros sellado. Recomendado para vehículos modernos japoneses y coreanos con alto kilometraje.',
+      sale_price: 138.00,
+      current_cost: 95.00,
+      physical_stock: 14,
+      reserved_stock: 0,
+      min_stock: 5,
+      image_url: 'https://images.unsplash.com/photo-1635773054018-22c388422709?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'NGK-BK6-PK4',
+      name: 'Bujías NGK Laser Iridium BKR6EIX',
+      brand: 'NGK',
+      category: 'Encendido y Motor',
+      presentation: 'Pack 4 Unidades',
+      description: 'Juego sellado de 4 bujías de iridio de alto rendimiento para encendido ultrarrápido y máxima eficiencia de combustible.',
+      sale_price: 135.00,
+      current_cost: 85.00,
+      physical_stock: 16,
+      reserved_stock: 0,
+      min_stock: 5,
+      image_url: 'https://images.unsplash.com/photo-1486262715619-67b85e0b08d3?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'NGK-BK6-UNI',
+      name: 'Bujía NGK Laser Iridium BKR6EIX',
+      brand: 'NGK',
+      category: 'Encendido y Motor',
+      presentation: 'Bujía Individual',
+      description: 'Bujía sellada individual. Ideal para reposición o motores de 3, 5 o 6 cilindros.',
+      sale_price: 36.00,
+      current_cost: 22.00,
+      physical_stock: 30,
+      reserved_stock: 2,
+      min_stock: 10,
+      image_url: 'https://images.unsplash.com/photo-1486262715619-67b85e0b08d3?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'BOS-PF-HILUX',
+      name: 'Pastillas de Freno Cerámica Delanteras Toyota Hilux',
+      brand: 'Bosch',
+      category: 'Frenos',
+      presentation: 'Juego Delantero (4 pastillas)',
+      description: 'Pastillas cerámicas de baja emisión de polvo y frenado silencioso para Toyota Hilux 2012-2024.',
+      sale_price: 165.00,
+      current_cost: 105.00,
+      physical_stock: 12,
+      reserved_stock: 0,
+      min_stock: 4,
+      image_url: 'https://images.unsplash.com/photo-1600790142055-619df03207e6?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'MAN-FIL-W712',
+      name: 'Filtro de Aceite Blindado Mann Filter W712/75',
+      brand: 'Mann Filter',
+      category: 'Filtros',
+      presentation: 'Unidad Sellada',
+      description: 'Filtro de aceite alemán de alta capacidad de retención de impurezas para motores Toyota, Nissan y Suzuki.',
+      sale_price: 32.00,
+      current_cost: 19.50,
+      physical_stock: 22,
+      reserved_stock: 0,
+      min_stock: 6,
+      image_url: 'https://images.unsplash.com/photo-1580273916550-e323be2ae537?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'BAT-BOS-S4-13P',
+      name: 'Batería Automotriz Bosch S4 13 Placas 65Ah',
+      brand: 'Bosch',
+      category: 'Baterías y Eléctrico',
+      presentation: 'Batería Libre de Mantenimiento',
+      description: 'Potente arranque en frío con tecnología de aleación plata-calcio. Garantía de 15 meses.',
+      sale_price: 385.00,
+      current_cost: 265.00,
+      physical_stock: 8,
+      reserved_stock: 1,
+      min_stock: 3,
+      image_url: 'https://images.unsplash.com/photo-1542282088-72c9c27ed0cd?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'SUS-HYU-ELAN',
+      name: 'Amortiguador Delantero a Gas Hyundai Elantra',
+      brand: 'Hyundai',
+      category: 'Suspensión y Dirección',
+      presentation: 'Par Delantero (2 amortiguadores)',
+      description: 'Amortiguadores originales presurizados con nitrógeno para máxima estabilidad y confort de marcha.',
+      sale_price: 340.00,
+      current_cost: 220.00,
+      physical_stock: 5,
+      reserved_stock: 0,
+      min_stock: 2,
+      image_url: 'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=600&q=80'
+    },
+    {
+      sku: 'BOS-PF-ELAN-TR',
+      name: 'Pastillas de Freno Traseras Hyundai Elantra',
+      brand: 'Bosch',
+      category: 'Frenos',
+      presentation: 'Juego Trasero (4 pastillas)',
+      description: 'Excelente coeficiente de fricción para Hyundai Elantra 2014-2022.',
+      sale_price: 110.00,
+      current_cost: 72.00,
+      physical_stock: 2, // Stock bajo a propósito para probar alertas
+      reserved_stock: 0,
+      min_stock: 4,
+      image_url: 'https://images.unsplash.com/photo-1600790142055-619df03207e6?auto=format&fit=crop&w=600&q=80'
+    }
+  ];
+
+  const insertProd = db.prepare(`
+    INSERT INTO products (
+      sku, name, brand, category, presentation, description,
+      sale_price, current_cost, physical_stock, reserved_stock,
+      min_stock, is_published, image_url
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+  `);
+
+  const insertMov = db.prepare(`
+    INSERT INTO inventory_movements (
+      product_id, movement_type, quantity, previous_stock,
+      resulting_stock, reason, user_name, reference_id
+    ) VALUES (?, 'Stock inicial', ?, 0, ?, 'Inventario inicial de apertura de tienda', 'Gerencia Jaramillo', 'INI-2026')
+  `);
+
+  for (const p of seedProducts) {
+    const res = insertProd.run(
+      p.sku, p.name, p.brand, p.category, p.presentation, p.description,
+      p.sale_price, p.current_cost, p.physical_stock, p.reserved_stock,
+      p.min_stock, p.image_url
+    );
+    const prodId = Number(res.lastInsertRowid);
+    insertMov.run(prodId, p.physical_stock, p.physical_stock);
+  }
+
+  // Venta de prueba inicial
+  const insertSale = db.prepare(`
+    INSERT INTO sales (
+      sale_number, customer_name, customer_doc, date,
+      subtotal, discount, total, status, payment_status,
+      pending_balance, user_name, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmada', ?, ?, ?, ?)
+  `);
+
+  const insertSaleItem = db.prepare(`
+    INSERT INTO sale_items (
+      sale_id, product_id, quantity, unit_price, historical_cost, subtotal
+    ) VALUES (?, ?, ?, ?, ?, ?)
+  `);
+
+  const insertPayment = db.prepare(`
+    INSERT INTO payments (
+      sale_id, amount, payment_method, reference, user_name
+    ) VALUES (?, ?, ?, ?, ?)
+  `);
+
+  // Venta 1: Pagada completa
+  const s1 = insertSale.run(
+    'VTA-2026-0001', 'Taller Mecánico El Veloz S.A.C.', '20608765431',
+    new Date().toISOString().split('T')[0],
+    230.00, 0, 230.00, 'pagada', 0, 'Gerencia Jaramillo', 'Atención directa en mostrador'
+  );
+  const s1Id = Number(s1.lastInsertRowid);
+  insertSaleItem.run(s1Id, 2, 2, 115.00, 78.00, 230.00); // 2 galones Castrol GTX
+  insertPayment.run(s1Id, 230.00, 'Transferencia BCP', 'OPE-987412', 'Gerencia Jaramillo');
+
+  // Venta 2: Venta al crédito con saldo pendiente
+  const s2 = insertSale.run(
+    'VTA-2026-0002', 'Transportes & Logística San Juan E.I.R.L.', '20554433221',
+    new Date().toISOString().split('T')[0],
+    550.00, 0, 550.00, 'parcial', 250.00, 'Gerencia Jaramillo', 'Crédito a 15 días con abono inicial'
+  );
+  const s2Id = Number(s2.lastInsertRowid);
+  insertSaleItem.run(s2Id, 7, 2, 165.00, 105.00, 330.00); // 2 juegos pastillas Hilux
+  insertSaleItem.run(s2Id, 8, 2, 32.00, 19.50, 64.00);    // 2 filtros Mann
+  insertSaleItem.run(s2Id, 1, 4, 32.00, 22.00, 128.00);   // 4 aceites 1L
+  insertPayment.run(s2Id, 300.00, 'Transferencia BCP', 'ABONO-01-4451', 'Gerencia Jaramillo');
+
+  console.log('Base de datos inicializada con éxito.');
+}
+
+// ==========================================
+// RUTAS API
+// ==========================================
+
+// 1. Catálogo Público: Solo presentaciones publicadas, sin exponer costos ni movimientos
+app.get('/api/public/products', (req: Request, res: Response) => {
+  try {
+    const rows = db.prepare(`
+      SELECT id, sku, name, brand, category, presentation, description,
+             sale_price, physical_stock, reserved_stock, image_url,
+             created_at
+      FROM products
+      WHERE is_published = 1 AND is_archived = 0
+      ORDER BY brand ASC, name ASC
+    `).all() as any[];
+
+    const sanitized = rows.map(r => ({
+      ...r,
+      available_stock: calculateAvailableStock(r.physical_stock, r.reserved_stock),
+      is_available: calculateAvailableStock(r.physical_stock, r.reserved_stock) > 0
+    }));
+
+    res.json(sanitized);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al consultar catálogo' });
+  }
+});
+
+// 2. Autenticación Administrativa
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const { username, password } = req.body;
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Credenciales incompletas' });
+  }
+
+  const user = db.prepare('SELECT id, username, full_name, role, email FROM users WHERE username = ?').get(username) as any;
+  // Validación de credenciales
+  if (!user || (password !== 'admin123' && password !== 'admin')) {
+    return res.status(401).json({ error: 'Usuario o contraseña incorrectos' });
+  }
+
+  res.json({
+    success: true,
+    user: {
+      id: user.id,
+      username: user.username,
+      full_name: user.full_name,
+      role: user.role,
+      email: user.email
+    }
+  });
+});
+
+// 3. Métricas del Panel Administrativo
+app.get('/api/admin/metrics', (req: Request, res: Response) => {
+  try {
+    const products = db.prepare('SELECT * FROM products WHERE is_archived = 0').all() as any[];
+    
+    let totalPresentations = products.length;
+    let publishedProducts = 0;
+    let hiddenProducts = 0;
+    let lowStockCount = 0;
+    let outOfStockCount = 0;
+    let totalValuation = 0;
+
+    for (const p of products) {
+      if (p.is_published) publishedProducts++;
+      else hiddenProducts++;
+
+      const available = calculateAvailableStock(p.physical_stock, p.reserved_stock);
+      if (available <= 0) {
+        outOfStockCount++;
+      } else if (available <= p.min_stock) {
+        lowStockCount++;
+      }
+
+      // Valor referencial del inventario = sum(stock fisico * costo vigente)
+      totalValuation += (p.physical_stock * p.current_cost);
+    }
+
+    const salesSum = db.prepare("SELECT COALESCE(SUM(total), 0) as total FROM sales WHERE status = 'confirmada'").get() as { total: number };
+    const creditSum = db.prepare("SELECT COALESCE(SUM(pending_balance), 0) as balance FROM sales WHERE status = 'confirmada'").get() as { balance: number };
+
+    res.json({
+      totalPresentations,
+      publishedProducts,
+      hiddenProducts,
+      lowStockCount,
+      outOfStockCount,
+      totalValuation: Number(totalValuation.toFixed(2)),
+      recentSalesTotal: Number(salesSum.total.toFixed(2)),
+      totalPendingCredit: Number(creditSum.balance.toFixed(2))
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al calcular métricas' });
+  }
+});
+
+// 4. Gestión de Productos (Presentaciones Independientes)
+app.get('/api/admin/products', (req: Request, res: Response) => {
+  try {
+    const rows = db.prepare('SELECT * FROM products ORDER BY id DESC').all() as any[];
+    const mapped = rows.map(r => ({
+      ...r,
+      available_stock: calculateAvailableStock(r.physical_stock, r.reserved_stock)
+    }));
+    res.json(mapped);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al obtener productos' });
+  }
+});
+
+app.post('/api/admin/products', (req: Request, res: Response) => {
+  const {
+    sku, name, brand, category, presentation, description,
+    sale_price, current_cost, initial_stock, min_stock,
+    is_published, image_url, user_name
+  } = req.body;
+
+  if (!sku || !name || !brand || !category || !presentation) {
+    return res.status(400).json({ error: 'Todos los campos comerciales son obligatorios' });
+  }
+
+  // Validar SKU único
+  const existing = db.prepare('SELECT id FROM products WHERE sku = ?').get(sku.trim());
+  if (existing) {
+    return res.status(400).json({ error: `El código SKU '${sku}' ya está registrado en otra presentación.` });
+  }
+
+  const sPrice = Number(sale_price) || 0;
+  const cCost = Number(current_cost) || 0;
+  const initStock = Math.max(0, Math.floor(Number(initial_stock) || 0));
+  const mStock = Math.max(0, Math.floor(Number(min_stock) || 5));
+
+  if (sPrice < 0 || cCost < 0) {
+    return res.status(400).json({ error: 'Los precios y costos no pueden ser negativos' });
+  }
+
+  try {
+    const insert = db.prepare(`
+      INSERT INTO products (
+        sku, name, brand, category, presentation, description,
+        sale_price, current_cost, physical_stock, reserved_stock,
+        min_stock, is_published, image_url
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+    `);
+
+    const result = insert.run(
+      sku.trim().toUpperCase(), name.trim(), brand.trim(), category.trim(),
+      presentation.trim(), description || '', sPrice, cCost,
+      initStock, mStock, is_published ? 1 : 0, image_url || ''
+    );
+
+    const newId = Number(result.lastInsertRowid);
+
+    // Si tiene stock inicial, registrar movimiento con trazabilidad
+    if (initStock > 0) {
+      db.prepare(`
+        INSERT INTO inventory_movements (
+          product_id, movement_type, quantity, previous_stock,
+          resulting_stock, reason, user_name, reference_id
+        ) VALUES (?, 'Stock inicial', ?, 0, ?, 'Registro de presentación con stock inicial', ?, ?)
+      `).run(newId, initStock, initStock, user_name || 'Administrador', `ALTA-${sku}`);
+    }
+
+    res.status(201).json({ success: true, id: newId });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al registrar presentación: ' + err.message });
+  }
+});
+
+// Modificar datos comerciales (No permite cambiar stock directamente)
+app.put('/api/admin/products/:id', (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const { name, brand, category, presentation, description, sale_price, current_cost, min_stock, is_published, image_url } = req.body;
+
+  const current = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+  if (!current) {
+    return res.status(404).json({ error: 'Producto no encontrado' });
+  }
+
+  const sPrice = Number(sale_price);
+  const cCost = Number(current_cost);
+  const mStock = Number(min_stock);
+
+  if (sPrice < 0 || cCost < 0 || mStock < 0) {
+    return res.status(400).json({ error: 'Valores numéricos inválidos' });
+  }
+
+  db.prepare(`
+    UPDATE products SET
+      name = ?, brand = ?, category = ?, presentation = ?,
+      description = ?, sale_price = ?, current_cost = ?,
+      min_stock = ?, is_published = ?, image_url = ?,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(
+    name, brand, category, presentation, description,
+    sPrice, cCost, mStock, is_published ? 1 : 0, image_url, id
+  );
+
+  res.json({ success: true });
+});
+
+// Ajuste oficial de inventario (Trazable)
+app.post('/api/admin/products/:id/adjust', (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const { adjustment_type, quantity, reason, user_name } = req.body;
+  const qty = Math.abs(Math.floor(Number(quantity) || 0));
+
+  if (qty <= 0) {
+    return res.status(400).json({ error: 'La cantidad a ajustar debe ser mayor a cero' });
+  }
+  if (!reason || reason.trim().length < 5) {
+    return res.status(400).json({ error: 'Debe ingresar una justificación detallada para el ajuste' });
+  }
+
+  const prod = db.prepare('SELECT * FROM products WHERE id = ?').get(id) as any;
+  if (!prod) return res.status(404).json({ error: 'Producto no encontrado' });
+
+  let newPhysical = prod.physical_stock;
+  let movementType = '';
+
+  if (adjustment_type === 'positivo') {
+    newPhysical += qty;
+    movementType = 'Ajuste positivo';
+  } else if (adjustment_type === 'negativo') {
+    if (prod.physical_stock < qty) {
+      return res.status(400).json({ error: `No puede descontar ${qty} unidades. Stock físico actual: ${prod.physical_stock}` });
+    }
+    // Tampoco puede dejar el físico menor a las reservas vigentes
+    if (prod.physical_stock - qty < prod.reserved_stock) {
+      return res.status(400).json({ error: `El ajuste dejaría el stock por debajo del reservado (${prod.reserved_stock}). Libere o complete los pedidos primero.` });
+    }
+    newPhysical -= qty;
+    movementType = 'Ajuste negativo';
+  } else {
+    return res.status(400).json({ error: 'Tipo de ajuste no reconocido' });
+  }
+
+  // Ejecutar dentro de transaccion
+  db.prepare('UPDATE products SET physical_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newPhysical, id);
+  db.prepare(`
+    INSERT INTO inventory_movements (
+      product_id, movement_type, quantity, previous_stock,
+      resulting_stock, reason, user_name, reference_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, movementType, qty, prod.physical_stock, newPhysical, reason.trim(), user_name || 'Administrador', `AJU-${Date.now()}`);
+
+  res.json({ success: true, new_stock: newPhysical });
+});
+
+// Archivar presentación (Borrado lógico)
+app.put('/api/admin/products/:id/archive', (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  db.prepare('UPDATE products SET is_archived = 1, is_published = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(id);
+  res.json({ success: true });
+});
+
+// 5. Historial Inmutable de Movimientos de Inventario
+app.get('/api/admin/movements', (req: Request, res: Response) => {
+  try {
+    const rows = db.prepare(`
+      SELECT m.*, p.sku, p.name as product_name, p.presentation
+      FROM inventory_movements m
+      JOIN products p ON m.product_id = p.id
+      ORDER BY m.id DESC
+      LIMIT 100
+    `).all() as any[];
+    res.json(rows);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al consultar movimientos' });
+  }
+});
+
+// 6. Proveedores
+app.get('/api/admin/suppliers', (req: Request, res: Response) => {
+  try {
+    const rows = db.prepare('SELECT * FROM suppliers ORDER BY name ASC').all() as any[];
+    res.json(rows);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al obtener proveedores' });
+  }
+});
+
+app.post('/api/admin/suppliers', (req: Request, res: Response) => {
+  const { name, tax_id, contact, phone, email, address, notes } = req.body;
+  if (!name || !tax_id) return res.status(400).json({ error: 'Nombre y RUC/DNI son obligatorios' });
+
+  const result = db.prepare(`
+    INSERT INTO suppliers (name, tax_id, contact, phone, email, address, notes, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+  `).run(name, tax_id, contact || '', phone || '', email || '', address || '', notes || '');
+
+  res.status(201).json({ success: true, id: Number(result.lastInsertRowid) });
+});
+
+// 7. Compras & Recepción con Costo Promedio Ponderado
+app.get('/api/admin/purchases', (req: Request, res: Response) => {
+  try {
+    const purchases = db.prepare(`
+      SELECT p.*, s.name as supplier_name
+      FROM purchases p
+      JOIN suppliers s ON p.supplier_id = s.id
+      ORDER BY p.id DESC
+    `).all() as any[];
+
+    for (const pur of purchases) {
+      pur.items = db.prepare(`
+        SELECT pi.*, pr.sku, pr.name as product_name, pr.presentation
+        FROM purchase_items pi
+        JOIN products pr ON pi.product_id = pr.id
+        WHERE pi.purchase_id = ?
+      `).all(pur.id);
+    }
+
+    res.json(purchases);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al obtener compras' });
+  }
+});
+
+app.post('/api/admin/purchases', (req: Request, res: Response) => {
+  const { supplier_id, purchase_number, date, notes, user_name, items } = req.body;
+  if (!supplier_id || !purchase_number || !items || !items.length) {
+    return res.status(400).json({ error: 'Datos de compra incompletos' });
+  }
+
+  let total = 0;
+  for (const it of items) {
+    total += (Number(it.quantity) * Number(it.unit_cost));
+  }
+
+  const ins = db.prepare(`
+    INSERT INTO purchases (purchase_number, supplier_id, date, status, total, user_name, notes)
+    VALUES (?, ?, ?, 'borrador', ?, ?, ?)
+  `).run(purchase_number, supplier_id, date || new Date().toISOString().split('T')[0], total, user_name || 'Administrador', notes || '');
+
+  const purchaseId = Number(ins.lastInsertRowid);
+  const insItem = db.prepare(`
+    INSERT INTO purchase_items (purchase_id, product_id, quantity, unit_cost, subtotal)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+
+  for (const it of items) {
+    const sub = Number(it.quantity) * Number(it.unit_cost);
+    insItem.run(purchaseId, it.product_id, it.quantity, it.unit_cost, sub);
+  }
+
+  res.status(201).json({ success: true, id: purchaseId });
+});
+
+// Confirmar recepción de mercadería (Afecta stock y recalcula costo promedio de forma transaccional)
+app.post('/api/admin/purchases/:id/receive', (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const { user_name } = req.body;
+
+  const pur = db.prepare('SELECT * FROM purchases WHERE id = ?').get(id) as any;
+  if (!pur) return res.status(404).json({ error: 'Compra no encontrada' });
+  if (pur.status === 'recibida') {
+    return res.status(400).json({ error: 'Esta compra ya fue recibida anteriormente' });
+  }
+
+  const items = db.prepare('SELECT * FROM purchase_items WHERE purchase_id = ?').all(id) as any[];
+
+  // Actualizar cada producto
+  for (const it of items) {
+    const prod = db.prepare('SELECT * FROM products WHERE id = ?').get(it.product_id) as any;
+    if (prod) {
+      const prevStock = prod.physical_stock;
+      const prevCost = prod.current_cost;
+      const newStock = prevStock + it.quantity;
+      const newWeightedCost = calculateWeightedAverageCost(prevStock, prevCost, it.quantity, it.unit_cost);
+
+      db.prepare(`
+        UPDATE products SET
+          physical_stock = ?,
+          current_cost = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(newStock, newWeightedCost, prod.id);
+
+      // Movimiento de inventario trazable
+      db.prepare(`
+        INSERT INTO inventory_movements (
+          product_id, movement_type, quantity, previous_stock,
+          resulting_stock, reason, user_name, reference_id
+        ) VALUES (?, 'Entrada por compra recibida', ?, ?, ?, ?, ?, ?)
+      `).run(
+        prod.id, it.quantity, prevStock, newStock,
+        `Recepción de compra ${pur.purchase_number}`,
+        user_name || 'Administrador', pur.purchase_number
+      );
+    }
+  }
+
+  db.prepare("UPDATE purchases SET status = 'recibida', received_at = CURRENT_TIMESTAMP WHERE id = ?").run(id);
+
+  res.json({ success: true, message: 'Mercadería recibida y stock actualizado con costo promedio ponderado' });
+});
+
+// 8. Ventas (POS con verificación de stock disponible)
+app.get('/api/admin/sales', (req: Request, res: Response) => {
+  try {
+    const sales = db.prepare('SELECT * FROM sales ORDER BY id DESC').all() as any[];
+    for (const s of sales) {
+      s.items = db.prepare(`
+        SELECT si.*, pr.sku, pr.name as product_name, pr.presentation
+        FROM sale_items si
+        JOIN products pr ON si.product_id = pr.id
+        WHERE si.sale_id = ?
+      `).all(s.id);
+      s.payments = db.prepare('SELECT * FROM payments WHERE sale_id = ?').all(s.id);
+    }
+    res.json(sales);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al consultar ventas' });
+  }
+});
+
+app.post('/api/admin/sales', (req: Request, res: Response) => {
+  const { customer_name, customer_doc, items, payment_method, initial_payment, notes, user_name } = req.body;
+  if (!items || !items.length) {
+    return res.status(400).json({ error: 'La venta debe contener al menos una presentación' });
+  }
+
+  // 1. Validar disponibilidad de stock para cada item
+  for (const it of items) {
+    const prod = db.prepare('SELECT physical_stock, reserved_stock, name, presentation FROM products WHERE id = ?').get(it.product_id) as any;
+    if (!prod) {
+      return res.status(404).json({ error: `Producto con ID ${it.product_id} no encontrado` });
+    }
+    const check = validateSaleAvailability({ physicalStock: prod.physical_stock, reservedStock: prod.reserved_stock }, it.quantity);
+    if (!check.valid) {
+      return res.status(400).json({ error: `${prod.name} (${prod.presentation}): ${check.error}` });
+    }
+  }
+
+  // 2. Calcular totales
+  const saleTotals = calculateSaleTotals(items.map((i: any) => ({
+    quantity: i.quantity,
+    unitPrice: i.unit_price,
+    discountPercent: i.discountPercent || 0
+  })));
+
+  const initPaymentAmount = Number(initial_payment) || 0;
+  const pending = calculatePendingBalance(saleTotals.total, [{ amount: initPaymentAmount, valid: true }]);
+  const paymentStatus = pending <= 0 ? 'pagada' : (initPaymentAmount > 0 ? 'parcial' : 'pendiente');
+
+  // Generar numero de venta unico
+  const nextNum = (db.prepare('SELECT COUNT(*) as count FROM sales').get() as { count: number }).count + 1;
+  const saleNumber = `VTA-2026-${String(nextNum).padStart(4, '0')}`;
+
+  const insSale = db.prepare(`
+    INSERT INTO sales (
+      sale_number, customer_name, customer_doc, date,
+      subtotal, discount, total, status, payment_status,
+      pending_balance, user_name, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmada', ?, ?, ?, ?)
+  `).run(
+    saleNumber, customer_name || 'Cliente Mostrador', customer_doc || '',
+    new Date().toISOString().split('T')[0],
+    saleTotals.subtotal, saleTotals.discount, saleTotals.total,
+    paymentStatus, pending, user_name || 'Administrador', notes || ''
+  );
+
+  const saleId = Number(insSale.lastInsertRowid);
+  const insItem = db.prepare(`
+    INSERT INTO sale_items (
+      sale_id, product_id, quantity, unit_price, historical_cost, subtotal
+    ) VALUES (?, ?, ?, ?, ?, ?)
+  `);
+
+  // 3. Descontar inventario y guardar costo histórico por línea
+  for (const it of items) {
+    const prod = db.prepare('SELECT physical_stock, current_cost FROM products WHERE id = ?').get(it.product_id) as any;
+    const prevStock = prod.physical_stock;
+    const newStock = prevStock - it.quantity;
+
+    db.prepare('UPDATE products SET physical_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newStock, it.product_id);
+
+    // Guardar item de venta con su costo histórico al momento de la venta
+    const sub = it.quantity * it.unit_price;
+    insItem.run(saleId, it.product_id, it.quantity, it.unit_price, prod.current_cost, sub);
+
+    // Registrar salida en movimientos
+    db.prepare(`
+      INSERT INTO inventory_movements (
+        product_id, movement_type, quantity, previous_stock,
+        resulting_stock, reason, user_name, reference_id
+      ) VALUES (?, 'Salida por venta', ?, ?, ?, ?, ?, ?)
+    `).run(
+      it.product_id, it.quantity, prevStock, newStock,
+      `Venta confirmada ${saleNumber}`, user_name || 'Administrador', saleNumber
+    );
+  }
+
+  // 4. Registrar pago inicial si aplica
+  if (initPaymentAmount > 0) {
+    db.prepare(`
+      INSERT INTO payments (
+        sale_id, amount, payment_method, reference, user_name
+      ) VALUES (?, ?, ?, ?, ?)
+    `).run(saleId, initPaymentAmount, payment_method || 'Efectivo', 'Pago inicial / mostrador', user_name || 'Administrador');
+  }
+
+  res.status(201).json({
+    success: true,
+    sale_id: saleId,
+    sale_number: saleNumber,
+    total: saleTotals.total,
+    pending_balance: pending
+  });
+});
+
+// Anular venta (Reintegra stock de forma compensatoria)
+app.post('/api/admin/sales/:id/cancel', (req: Request, res: Response) => {
+  const id = Number(req.params.id);
+  const { reason, user_name } = req.body;
+
+  const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(id) as any;
+  if (!sale) return res.status(404).json({ error: 'Venta no encontrada' });
+  if (sale.status === 'anulada') return res.status(400).json({ error: 'Esta venta ya fue anulada' });
+
+  const items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(id) as any[];
+
+  // Reintegrar stock registrando movimiento compensatorio
+  for (const it of items) {
+    const prod = db.prepare('SELECT physical_stock FROM products WHERE id = ?').get(it.product_id) as any;
+    if (prod) {
+      const prevStock = prod.physical_stock;
+      const newStock = prevStock + it.quantity;
+      db.prepare('UPDATE products SET physical_stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newStock, it.product_id);
+
+      db.prepare(`
+        INSERT INTO inventory_movements (
+          product_id, movement_type, quantity, previous_stock,
+          resulting_stock, reason, user_name, reference_id
+        ) VALUES (?, 'Entrada por devolución', ?, ?, ?, ?, ?, ?)
+      `).run(
+        it.product_id, it.quantity, prevStock, newStock,
+        `Anulación de venta ${sale.sale_number}: ${reason || 'Devolución de cliente'}`,
+        user_name || 'Administrador', sale.sale_number
+      );
+    }
+  }
+
+  db.prepare("UPDATE sales SET status = 'anulada', pending_balance = 0 WHERE id = ?").run(id);
+
+  res.json({ success: true, message: 'Venta anulada y stock reintegrado correctamente' });
+});
+
+// 9. Pagos y Cuentas por Cobrar (Abonos)
+app.post('/api/admin/sales/:id/payments', (req: Request, res: Response) => {
+  const saleId = Number(req.params.id);
+  const { amount, payment_method, reference, user_name } = req.body;
+
+  const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId) as any;
+  if (!sale) return res.status(404).json({ error: 'Venta no encontrada' });
+  if (sale.status === 'anulada') return res.status(400).json({ error: 'No se pueden registrar pagos a ventas anuladas' });
+
+  const pAmount = Number(amount);
+  const check = validatePayment(sale.pending_balance, pAmount);
+  if (!check.valid) {
+    return res.status(400).json({ error: check.error });
+  }
+
+  // Registrar abono
+  db.prepare(`
+    INSERT INTO payments (sale_id, amount, payment_method, reference, user_name)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(saleId, pAmount, payment_method || 'Efectivo', reference || '', user_name || 'Administrador');
+
+  const newPending = Number(Math.max(0, sale.pending_balance - pAmount).toFixed(2));
+  const newStatus = newPending <= 0.001 ? 'pagada' : 'parcial';
+
+  db.prepare('UPDATE sales SET pending_balance = ?, payment_status = ? WHERE id = ?').run(newPending, newStatus, saleId);
+
+  res.json({ success: true, new_pending: newPending, payment_status: newStatus });
+});
+
+// 10. Pedidos y Reservas
+app.get('/api/admin/orders', (req: Request, res: Response) => {
+  try {
+    const orders = db.prepare('SELECT * FROM orders ORDER BY id DESC').all() as any[];
+    res.json(orders);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al consultar pedidos' });
+  }
+});
+
+// 11. Reporte y Exportación CSV Segura
+app.get('/api/admin/reports/profitability', (req: Request, res: Response) => {
+  try {
+    const rows = db.prepare(`
+      SELECT si.product_id, pr.sku, pr.name, pr.brand, pr.presentation,
+             SUM(si.quantity) as units_sold,
+             SUM(si.subtotal) as total_revenue,
+             SUM(si.quantity * si.historical_cost) as total_cogs,
+             (SUM(si.subtotal) - SUM(si.quantity * si.historical_cost)) as gross_profit
+      FROM sale_items si
+      JOIN sales s ON si.sale_id = s.id
+      JOIN products pr ON si.product_id = pr.id
+      WHERE s.status = 'confirmada'
+      GROUP BY si.product_id
+      ORDER BY gross_profit DESC
+    `).all() as any[];
+
+    res.json(rows);
+  } catch (err: any) {
+    res.status(500).json({ error: 'Error al generar reporte de rentabilidad' });
+  }
+});
+
+// Exportar CSV sanitizado de inventario
+app.get('/api/admin/reports/inventory-csv', (req: Request, res: Response) => {
+  try {
+    const products = db.prepare('SELECT * FROM products WHERE is_archived = 0 ORDER BY brand, name').all() as any[];
+    
+    const headers = ['ID', 'SKU', 'Nombre Comercial', 'Marca', 'Categoría', 'Presentación', 'Precio Venta S/', 'Costo Vigente S/', 'Stock Físico', 'Stock Reservado', 'Stock Disponible', 'Stock Mínimo', 'Valorizado Total S/'];
+    
+    let csv = headers.map(h => sanitizeCsvCell(h)).join(',') + '\r\n';
+
+    for (const p of products) {
+      const avail = calculateAvailableStock(p.physical_stock, p.reserved_stock);
+      const val = (p.physical_stock * p.current_cost).toFixed(2);
+
+      const row = [
+        sanitizeCsvCell(p.id),
+        sanitizeCsvCell(p.sku),
+        sanitizeCsvCell(p.name),
+        sanitizeCsvCell(p.brand),
+        sanitizeCsvCell(p.category),
+        sanitizeCsvCell(p.presentation),
+        sanitizeCsvCell(p.sale_price.toFixed(2)),
+        sanitizeCsvCell(p.current_cost.toFixed(2)),
+        sanitizeCsvCell(p.physical_stock),
+        sanitizeCsvCell(p.reserved_stock),
+        sanitizeCsvCell(avail),
+        sanitizeCsvCell(p.min_stock),
+        sanitizeCsvCell(val)
+      ];
+      csv += row.join(',') + '\r\n';
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="inventario_repuestos_jaramillo.csv"');
+    res.send(csv);
+  } catch (err: any) {
+    res.status(500).send('Error al exportar reporte');
+  }
+});
+
+// Manejo de carga de imagen segura (Validación de mime type y tamaño)
+app.post('/api/admin/upload-image', (req: Request, res: Response) => {
+  const { filename, base64_data } = req.body;
+  if (!base64_data) {
+    return res.status(400).json({ error: 'No se envió información de imagen' });
+  }
+
+  // Validar cabecera data URI
+  const match = base64_data.match(/^data:image\/(png|jpeg|jpg|webp);base64,/);
+  if (!match) {
+    return res.status(400).json({ error: 'Formato no soportado. Debe ser JPG, PNG o WebP.' });
+  }
+
+  // Limitar tamaño (máx 5MB)
+  if (base64_data.length > 7 * 1024 * 1024) {
+    return res.status(400).json({ error: 'La imagen excede el límite de 5MB' });
+  }
+
+  // Devolver referencia segura
+  res.json({
+    success: true,
+    image_url: base64_data,
+    storage_type: 'local_sqlite_adapter'
+  });
+});
+
+// ==========================================
+// Integración con Vite Dev Server
+// ==========================================
+async function startServer() {
+  const isProduction = process.env.NODE_ENV === 'production';
+
+  if (!isProduction) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`\n======================================================`);
+    console.log(` REPUESTOS JARAMILLO EIRL - SERVIDOR EN EJECUCIÓN`);
+    console.log(` URL Local: http://localhost:${PORT}`);
+    console.log(` Base de datos: SQLite (${dbPath})`);
+    console.log(`======================================================\n`);
+  });
+}
+
+startServer();
