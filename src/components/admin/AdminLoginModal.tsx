@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Logo } from '../brand/Logo.tsx';
-import { Lock, User, Eye, EyeOff, ShieldCheck, AlertCircle } from 'lucide-react';
+import { Lock, User, Eye, EyeOff, AlertCircle } from 'lucide-react';
 import { AdminUser } from '../../types/index.ts';
 import { api } from '../../services/api.ts';
 
@@ -11,8 +11,8 @@ interface AdminLoginModalProps {
 }
 
 export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({ isOpen, onClose, onLoginSuccess }) => {
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin123');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,17 +97,6 @@ export const AdminLoginModal: React.FC<AdminLoginModalProps> = ({ isOpen, onClos
                 {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
-          </div>
-
-          {/* Quick info credentials */}
-          <div className="p-3 bg-blue-950/30 border border-blue-900/40 rounded-xl text-[11px] text-blue-300 flex items-center justify-between">
-            <span className="flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-blue-400" />
-              Credenciales de prueba:
-            </span>
-            <span className="font-mono font-bold text-white bg-blue-900/40 px-2 py-0.5 rounded">
-              admin / admin123
-            </span>
           </div>
 
           <div className="pt-2 flex items-center justify-between gap-3">

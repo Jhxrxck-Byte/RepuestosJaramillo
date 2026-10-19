@@ -68,7 +68,7 @@ export const PublicCatalog: React.FC<PublicCatalogProps> = ({ products, loading,
   }, [products, searchTerm, selectedCategory, selectedBrand]);
 
   const handleWhatsApp = (p: ProductPresentation) => {
-    const phone = '51987654321';
+    const phone = '51982199396';
     const text = encodeURIComponent(
       `Hola Repuestos Jaramillo EIRL, deseo consultar disponibilidad y precio del repuesto:\n` +
       `• Producto: ${p.name}\n` +
@@ -86,7 +86,7 @@ export const PublicCatalog: React.FC<PublicCatalogProps> = ({ products, loading,
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             <span className="flex items-center gap-1">
-              <Phone className="w-3.5 h-3.5" /> Central Telefónica / Pedidos: +51 987 654 321
+              <Phone className="w-3.5 h-3.5" /> Central Telefónica / Pedidos: +51 982 199 396
             </span>
             <span className="hidden md:inline text-blue-200">|</span>
             <span className="hidden md:flex items-center gap-1 text-blue-100">
@@ -116,7 +116,7 @@ export const PublicCatalog: React.FC<PublicCatalogProps> = ({ products, loading,
           {/* Quick Contact & Action Buttons */}
           <div className="flex items-center gap-3">
             <a
-              href="https://wa.me/51987654321?text=Hola%20Repuestos%20Jaramillo,%20deseo%20hacer%20una%20consulta"
+              href="https://wa.me/51982199396?text=Hola%20Repuestos%20Jaramillo,%20deseo%20hacer%20una%20consulta"
               target="_blank"
               rel="noopener noreferrer"
               className="hidden sm:inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-md transition-all cursor-pointer"
